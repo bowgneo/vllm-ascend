@@ -33,7 +33,12 @@ By default, sleep mode only releases memory managed by the sleep-mode allocator.
 llm = LLM(
     "Qwen/Qwen2.5-0.5B-Instruct",
     enable_sleep_mode=True,
-    additional_config={"enable_sleep_mode_extra_cleanup": True},
+    additional_config={
+        "rl_config": {
+            "enabled": True,
+            "sleep_mode_extra_cleanup": True,
+        }
+    },
 )
 ```
 
@@ -42,10 +47,10 @@ For online serving, pass the same option through `--additional-config`:
 ```bash
 vllm serve Qwen/Qwen2.5-0.5B-Instruct \
     --enable-sleep-mode \
-    --additional-config '{"enable_sleep_mode_extra_cleanup": true}'
+    --additional-config '{"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}}'
 ```
 
-When `enable_sleep_mode_extra_cleanup` is enabled, `sleep()` additionally:
+When `rl_config.sleep_mode_extra_cleanup` is enabled, `sleep()` additionally:
 
 - clears ACL graph attention workspaces and invalidates captured ACL graph caches when ACL graph is enabled;
 - resets the model runner graph manager so ACL graphs can be captured again after wakeup;
@@ -55,7 +60,7 @@ During `wake_up()`, vLLM Ascend restores the HCCL process groups, refreshes MoE 
 
 !!! note
 
-    Extra cleanup trades lower sleep-time NPU memory usage for longer wakeup latency. In particular, if ACL graph is enabled, `wake_up()` must call `capture_model()` again after the model state has been restored. Keep `enable_sleep_mode_extra_cleanup` disabled when lower wakeup latency is more important than releasing HCCL and ACL graph workspace memory.
+    Extra cleanup trades lower sleep-time NPU memory usage for longer wakeup latency. In particular, if ACL graph is enabled, `wake_up()` must call `capture_model()` again after the model state has been restored. Keep `rl_config.sleep_mode_extra_cleanup` disabled when lower wakeup latency is more important than releasing HCCL and ACL graph workspace memory. The former top-level `enable_sleep_mode_extra_cleanup` option has been removed.
 
 For level 2 sleep, wakeup can be split into two phases:
 
@@ -67,7 +72,12 @@ llm.wake_up(tags=["kv_cache"])
 
 With extra cleanup enabled, ACL graphs are recaptured only when `tags` is `None` or contains `"kv_cache"`. This avoids recapturing graphs before externally reloaded weights and KV-cache state are ready.
 
-## Prepare Model Weights
+Sleep-mode CPU backups are retained after wake-up and reused by later sleep
+cycles; they are released when the allocation is discarded or freed. In
+colocated RL deployments this increases host memory usage during active
+inference.
+
+## Prepare model weights
 
 Use the `Qwen2.5-0.5B-Instruct` model weights. With `VLLM_USE_MODELSCOPE=True`, the model will be downloaded automatically from ModelScope.
 
@@ -95,7 +105,6 @@ The following is a simple example of how to use sleep mode.
 
     os.environ["VLLM_USE_MODELSCOPE"] = "True"
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-    os.environ["VLLM_ASCEND_ENABLE_NZ"] = "0"
 
     if __name__ == "__main__":
         prompt = "How are you?"
@@ -104,7 +113,11 @@ The following is a simple example of how to use sleep mode.
         print(f"Free memory before sleep: {free / 1024 ** 3:.2f} GiB")
         # record npu memory use baseline in case other process is running
         used_bytes_baseline = total - free
-        llm = LLM("Qwen/Qwen2.5-0.5B-Instruct", enable_sleep_mode=True)
+        llm = LLM(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            enable_sleep_mode=True,
+            additional_config={"weight_nz_mode": 0},
+        )
         sampling_params = SamplingParams(temperature=0, max_tokens=10)
         output = llm.generate(prompt, sampling_params)
 
@@ -124,17 +137,19 @@ The following is a simple example of how to use sleep mode.
     ```
 
 - Online serving:
+
     !!! note
 
-            Considering there may be a risk of malicious access, please make sure you are under a dev-mode, and explicitly specify the dev environment `VLLM_SERVER_DEV_MODE` to expose these endpoints (sleep/wake up).
+        Considering there may be a risk of malicious access, please make sure you are under a dev-mode, and explicitly specify the dev environment `VLLM_SERVER_DEV_MODE` to expose these endpoints (sleep/wake up).
 
     ```bash
     export VLLM_SERVER_DEV_MODE="1"
     export VLLM_WORKER_MULTIPROC_METHOD="spawn"
     export VLLM_USE_MODELSCOPE="True"
-    export VLLM_ASCEND_ENABLE_NZ="0"
 
-    vllm serve Qwen/Qwen2.5-0.5B-Instruct --enable-sleep-mode
+    vllm serve Qwen/Qwen2.5-0.5B-Instruct \
+        --enable-sleep-mode \
+        --additional-config='{"weight_nz_mode": 0}'
 
     # after serving is up, post to these endpoints.
     # /sleep reads level from the query string (JSON body is ignored).
@@ -157,7 +172,7 @@ The following is a simple example of how to use sleep mode.
             "temperature": 0
         }'
 
-    # --- Level 2: discard weights and KV cache ---
+    # --- Level 2: discard parameter-only weights and KV cache ---
     # tags must be in ["weights", "kv_cache"]. After waking weights,
     # reload the checkpoint on every worker before waking kv_cache.
     curl -X POST "http://127.0.0.1:8000/sleep?level=2"

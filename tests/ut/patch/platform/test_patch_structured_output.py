@@ -16,13 +16,28 @@ from vllm_ascend.patch.platform import patch_structured_output  # noqa: F401
 MODEL_CONFIG = SimpleNamespace(is_diffusion=False)
 
 
+def allow_guidance_tokenizer(monkeypatch) -> None:
+    """Accept the dummy tokenizer for the guidance backend.
+
+    Both supported vLLM lanes gate the guidance backend on
+    ``GuidanceBackend.is_tokenizer_supported``. The tests pass
+    ``tokenizer=object()``, so make the backend accept it.
+    """
+    monkeypatch.setattr(
+        backend_guidance.GuidanceBackend,
+        "is_tokenizer_supported",
+        staticmethod(lambda tokenizer: True),
+    )
+
+
 class FakeBackend:
     def __init__(self, vllm_config, tokenizer, vocab_size):
         self.vllm_config = vllm_config
         self.tokenizer = tokenizer
         self.vocab_size = vocab_size
 
-    def compile_grammar(self, request_type, grammar_spec):
+    def compile_grammar(self, request_type, grammar_spec, stop_token_ids=None):
+        assert stop_token_ids == {2}
         return (type(self).__name__, request_type, grammar_spec)
 
 
@@ -40,12 +55,20 @@ def make_manager() -> StructuredOutputManager:
     manager.vllm_config = SimpleNamespace(model_config=SimpleNamespace(get_vocab_size=lambda: 128))
     manager.tokenizer = object()
     manager._use_async_grammar_compilation = False
+    # vLLM main's ``StructuredOutputManager.grammar_init`` reads this; it is
+    # set by ``__init__``, which this stub bypasses.
+    manager.backend_name = None
     return manager
 
 
 def make_request(backend: str):
+    sampling_params = SimpleNamespace(
+        structured_outputs=SimpleNamespace(_backend=backend),
+        all_stop_token_ids={2},
+    )
     return SimpleNamespace(
-        sampling_params=SimpleNamespace(structured_outputs=SimpleNamespace(_backend=backend)),
+        request_id="structured-output-test",
+        sampling_params=sampling_params,
         structured_output_request=SimpleNamespace(
             structured_output_key=(StructuredOutputOptions.JSON, "{}"),
             grammar=None,
@@ -65,10 +88,12 @@ def validate_structured_outputs(params, config):
 
 
 def test_sampling_params_rejects_mixed_structured_output_backends(monkeypatch):
+    allow_guidance_tokenizer(monkeypatch)
+
     def fake_validate_xgrammar(sampling_params):
         schema = sampling_params.structured_outputs.json
         if schema.get("force_guidance"):
-            raise ValueError("xgrammar unsupported")
+            raise VLLMValidationError("xgrammar unsupported")
 
     monkeypatch.setattr(
         backend_xgrammar,
@@ -99,6 +124,7 @@ def test_sampling_params_rejects_mixed_structured_output_backends(monkeypatch):
 
 
 def test_sampling_params_allows_consistent_guidance_backend(monkeypatch):
+    allow_guidance_tokenizer(monkeypatch)
     monkeypatch.setattr(
         backend_guidance,
         "has_guidance_unsupported_json_features",
@@ -120,10 +146,11 @@ def test_sampling_params_allows_consistent_guidance_backend(monkeypatch):
 
 
 def test_failed_first_validation_does_not_lock_config(monkeypatch):
+    allow_guidance_tokenizer(monkeypatch)
     monkeypatch.setattr(
         backend_xgrammar,
         "validate_xgrammar_grammar",
-        lambda sampling_params: (_ for _ in ()).throw(ValueError("xgrammar error")),
+        lambda sampling_params: (_ for _ in ()).throw(VLLMValidationError("xgrammar error")),
     )
     monkeypatch.setattr(
         backend_guidance,
@@ -133,12 +160,12 @@ def test_failed_first_validation_does_not_lock_config(monkeypatch):
     monkeypatch.setattr(
         backend_guidance,
         "validate_guidance_grammar",
-        lambda sampling_params, tokenizer=None: (_ for _ in ()).throw(ValueError("guidance error")),
+        lambda sampling_params, tokenizer=None: (_ for _ in ()).throw(VLLMValidationError("guidance error")),
     )
 
     config = StructuredOutputsConfig(backend="auto")
     params = SamplingParams(structured_outputs=StructuredOutputsParams(json={"force_guidance": True}))
-    with pytest.raises(ValueError, match="guidance error"):
+    with pytest.raises(VLLMValidationError, match="guidance error"):
         validate_structured_outputs(params, config)
 
     assert not hasattr(config, patch_structured_output._BACKEND_ATTR)
