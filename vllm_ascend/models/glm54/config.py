@@ -5,11 +5,12 @@ from typing import TYPE_CHECKING
 
 import torch
 from transformers import GlmMoeDsaConfig, PreTrainedConfig
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
@@ -223,6 +224,26 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
+def _validate_glm54_transfer(vllm_config, transfer):
+    connector = getattr(transfer, "kv_connector", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    if connector == "MultiConnector":
+        # Match upstream MultiConnector: each child has its own role and defaults.
+        for child in extra.get("connectors", []):
+            if child.get("kv_connector") in (*ASCEND_STORE_CONNECTORS, "MooncakePullConnector", "MooncakeConnectorV2"):
+                _validate_glm54_transfer(vllm_config, KVTransferConfig(**child))
+        return
+    if connector in ASCEND_STORE_CONNECTORS:
+        return
+    if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
+        raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
+        raise ValueError("GLM-5.4 PD supports BF16, FP8 and INT8 KV cache")
+    if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
+        raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
@@ -250,29 +271,8 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 requires BF16")
     if vllm_config.speculative_config is not None:
         raise ValueError("GLM-5.4 text generation does not support speculative decoding")
-    transfer = vllm_config.kv_transfer_config
-    # Core infers HiSparseConfig from a local connector after the model hook.
-    local_hisparse = (
-        transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
-    )
-    if local_hisparse or is_hisparse_enabled(vllm_config):
-        if transfer is not None and not transfer.has_connector("HiSparseConnector"):
-            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
-        # With prefix caching, Core adds Indexer offload after this hook
-        # without restoring the corresponding loop window.
-        if (
-            transfer is None
-            and vllm_config.cache_config.enable_prefix_caching
-            and getattr(vllm_config.attention_config.hisparse_config, "auto_total_host_mem_gib", None) is not None
-        ):
-            raise ValueError(
-                "GLM-5.4 HiSparse does not support auto_total_host_mem_gib with prefix caching. "
-                "Configure HiSparseConnector with host_pool_gib instead."
-            )
-        if cache_dtype not in ("int8", "fp8"):
-            raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
-    elif transfer is not None:
-        raise ValueError("GLM-5.4 text generation requires colocated KV cache")
+    if vllm_config.kv_transfer_config is not None:
+        _validate_glm54_transfer(vllm_config, vllm_config.kv_transfer_config)
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
     if getattr(parallel, "enable_eplb", False):
