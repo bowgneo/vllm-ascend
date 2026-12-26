@@ -20,7 +20,13 @@ from vllm_ascend.attention.indexer import (
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadata, AscendHiSparseMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
+from vllm_ascend.attention.utils import (
+    SFA_QSFA_TILE_SIZE,
+    PreprocessType,
+    maybe_save_kv_layer_to_connector,
+    merge_prefill_chunks,
+    wait_for_kv_layer_from_connector,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
@@ -474,7 +480,9 @@ class LoopAttentionImpl:
             return output.zero_()
         metadata = get_forward_context().attn_metadata
         assert isinstance(metadata, dict)
-        return self.source.impl.forward_window(
+        # Window attention bypasses the layer transfer hooks in AscendSFAImpl._forward_impl.
+        wait_for_kv_layer_from_connector(layer_name)
+        result = self.source.impl.forward_window(
             hidden_states,
             kv_cache,
             attn_metadata,
@@ -483,3 +491,5 @@ class LoopAttentionImpl:
             main_metadata=metadata[self.source.layer_name],
             window_size=self.window,
         )
+        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+        return result
