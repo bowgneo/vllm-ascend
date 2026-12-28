@@ -17,6 +17,7 @@ import unittest
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
+from enum import Enum
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,6 +61,7 @@ def _load_production():
         "np": np,
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
+        "Enum": Enum,
         "KVCacheGroup": _NativeKVCacheGroup,
         "resolve_dcp_kv_block_size": lambda group, dcp_world_size: (
             group.block_size * (dcp_world_size if group.dcp_sharded else 1)
@@ -90,7 +92,8 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
-    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes", "is_kv_save_role"})
+    load("kv_transfer.py", {"KeyHeadMode", "key_head_or_tp_rank"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [
@@ -106,13 +109,14 @@ def _load_production():
     )
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
-    load("pool_worker.py", {"_uses_shared_dcp_region"}, "BaseKVPoolWorker")
+    load("pool_worker.py", {"_group_key_head_mode", "_uses_shared_dcp_region"}, "BaseKVPoolWorker")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
     load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
     load(
         "layerwise/pool_worker.py",
         {
             "_build_group_layer_builders",
+            "_is_layerwise_save_owner",
             "_make_layerwise_partial_key",
             "_compute_reachable_store_masks",
             "_compute_reachable_load_masks",
@@ -265,6 +269,42 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 available.remove(missing)
                 self.assertEqual(self.production["_query_layerwise_block_hits"](scheduler, [expected]), [False])
                 available.add(missing)
+
+    def test_replicated_ple_writers_match_scheduler_keys(self):
+        tp_size, pcp_size, num_kv_heads = 4, 2, 2
+        with patch.object(_MambaSpec, "tp_replicated", True):
+            builder = self.bind(tp=tp_size, pcp=pcp_size, dcp=pcp_size, pp=1)
+        scheduler = SimpleNamespace(
+            layerwise_keys=builder,
+            dspark_prefix_keys=None,
+            sharded_mamba_group_ids=set(),
+            num_mamba_speculative_blocks_by_group={1: 0},
+            tp_size=tp_size,
+            put_step=tp_size // num_kv_heads,
+        )
+        worker = SimpleNamespace(
+            kv_role="kv_producer",
+            save_decode_cache=False,
+            pcp_size=pcp_size,
+            dcp_size=pcp_size,
+            use_layerwise_transfer=True,
+            sharded_mamba_group_ids=set(),
+            dcp_replicated_group_ids={1},
+            group_uses_align_state=[False, True],
+            put_step=scheduler.put_step,
+        )
+        mode = self.production["_group_key_head_mode"](worker, 1)
+        written = []
+        for pcp in range(pcp_size):
+            for tp in range(tp_size):
+                worker.pcp_rank, worker.tp_rank = pcp, tp
+                if self.production["_is_layerwise_save_owner"](worker, 1):
+                    self.assertEqual(pcp, 0)
+                    rank = self.production["key_head_or_tp_rank"](mode, tp, pcp, tp_size, pcp_size, worker.put_step)
+                    written.append(builder.make_full_key(1, "hash", rank, 0, pcp, pcp))
+        expected = self.production["_make_layerwise_hit_check_keys"](scheduler, 1, "hash")
+        self.assertEqual(len(set(expected)), tp_size)
+        self.assertCountEqual(written, expected)
 
     def test_worker_partial_objects_keep_their_shard_coordinates(self):
         builder = self.bind()

@@ -871,6 +871,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return True
 
         if group_id in getattr(self, "dcp_replicated_group_ids", ()) and self.use_layerwise_transfer:
+            # Align-state keys are indexed by TP rank and shared across PCP replicas.
+            if self.group_uses_align_state[group_id]:
+                return self.pcp_rank == 0
             # Replicated windows need one writer per head, across TP/PCP replicas.
             return self.tp_rank % self.put_step == 0 and self.pcp_rank == 0
 
