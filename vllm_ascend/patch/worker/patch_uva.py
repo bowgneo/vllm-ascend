@@ -27,8 +27,6 @@ import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_ascend.ascend_config import is_pageable_uva_staging_enabled
-
 
 def check_triton_ascend_version_valid() -> bool:
     """
@@ -166,12 +164,11 @@ class UvaBufferWrapper:
     """
 
     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
-        self._pin_memory = not is_pageable_uva_staging_enabled()
-        self._cpu: torch.Tensor = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=self._pin_memory)
+        self._cpu: torch.Tensor = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
         self._np: np.ndarray = self._cpu.numpy()
         self._modified_indices: set[int] = set()
         self._dirty_prefix_end = 0
-        requested_real_uva = self._pin_memory and is_uva_available()
+        requested_real_uva = is_uva_available()
         if requested_real_uva:
             import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
 
@@ -209,9 +206,7 @@ class UvaBufferWrapper:
             return
         prefix_end = self._dirty_prefix_end
         if prefix_end:
-            _int64_storage(self._uva[:prefix_end]).copy_(
-                _int64_storage(self._cpu[:prefix_end]), non_blocking=self._pin_memory
-            )
+            _int64_storage(self._uva[:prefix_end]).copy_(_int64_storage(self._cpu[:prefix_end]), non_blocking=True)
         # Sparse writes can precede or follow a prefix write. Only copy rows
         # outside the prefix, and retire both markers after successful enqueue.
         dirty_rows = sorted(row for row in self._modified_indices if row >= prefix_end)
@@ -222,21 +217,19 @@ class UvaBufferWrapper:
                 # Individual row marks can cover any contiguous range.
                 # Slice copy_ preserves the pinned source for async DMA.
                 _int64_storage(self._uva[start_row : start_row + n_dirty]).copy_(
-                    _int64_storage(self._cpu[start_row : start_row + n_dirty]), non_blocking=self._pin_memory
+                    _int64_storage(self._cpu[start_row : start_row + n_dirty]), non_blocking=True
                 )
             else:
                 # Sparse modification pattern — fall back to indexed copy.
                 # Explicitly re-pin the CPU source so that non_blocking is
                 # not silently degraded. uint64 is copied through its int64
                 # storage because NPU rejects DT_UINT64 in the copy kernel.
-                src = self._cpu[dirty_rows]
-                if self._pin_memory:
-                    src = src.pin_memory()
+                src = self._cpu[dirty_rows].pin_memory()
                 if src.dtype == torch.uint64:
-                    copied = _int64_storage(src).to(device="npu", non_blocking=self._pin_memory)
+                    copied = _int64_storage(src).to(device="npu", non_blocking=True)
                     _int64_storage(self._uva)[dirty_rows] = copied
                 else:
-                    self._uva[dirty_rows] = src.to(device="npu", non_blocking=self._pin_memory)
+                    self._uva[dirty_rows] = src.to(device="npu", non_blocking=True)
         self._modified_indices.clear()
         self._dirty_prefix_end = 0
 
