@@ -223,8 +223,22 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
-def _validate_glm54_transfer(transfer: KVTransferConfig) -> None:
-    connector = transfer.kv_connector
+def _validate_glm54_transfer(transfer: KVTransferConfig | None, cache_dtype: str, hisparse: bool) -> None:
+    # Core infers HiSparse from the connector after the model hook.
+    connector = transfer.kv_connector if transfer is not None else None
+    if transfer is not None and connector == "HiSparseConnector" and transfer.kv_role != "kv_both":
+        raise ValueError("GLM-5.4 local HiSparse requires kv_both")
+    has_hisparse = connector == "HiSparseConnector" or (
+        transfer is not None and connector == "MultiConnector" and transfer.has_connector("HiSparseConnector")
+    )
+    if hisparse or has_hisparse:
+        if transfer is not None and not has_hisparse:
+            raise ValueError("GLM-5.4 local HiSparse or PD decode requires HiSparseConnector")
+        if cache_dtype not in ("int8", "fp8"):
+            raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+        return
+    if transfer is None:
+        return
     if connector in ("MultiConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"):
         return
     if connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
@@ -260,10 +274,8 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 requires BF16")
     if vllm_config.speculative_config is not None:
         raise ValueError("GLM-5.4 text generation does not support speculative decoding")
-    if vllm_config.kv_transfer_config is not None:
-        _validate_glm54_transfer(vllm_config.kv_transfer_config)
-    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-        raise ValueError("GLM-5.4 text generation does not support HiSparse")
+    hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+    _validate_glm54_transfer(vllm_config.kv_transfer_config, cache_dtype, hisparse)
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
     if getattr(parallel, "enable_eplb", False):

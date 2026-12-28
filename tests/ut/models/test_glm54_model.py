@@ -8,7 +8,7 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.forward_context import override_forward_context
@@ -118,12 +118,10 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "mtp"])
+@pytest.mark.parametrize("mode", ["pcp", "dcp", "eplb", "mtp"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
-    if mode == "hisparse":
-        value.attention_config = SimpleNamespace(hisparse_config=object())
-    elif mode == "pcp":
+    if mode == "pcp":
         value.parallel_config.prefill_context_parallel_size = 2
     elif mode == "dcp":
         value.parallel_config.decode_context_parallel_size = 2
@@ -145,6 +143,51 @@ def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
     glm54_config.Glm54ModelConfig.verify_and_update_config(value)
     with pytest.raises(ValueError, match="MoE sequence parallelism"):
         Glm54Model(vllm_config=value)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("cache_dtype", ["int8", "fp8"])
+def test_local_hisparse_transfer(explicit, cache_dtype):
+    value = config()
+    value.cache_config.cache_dtype = cache_dtype
+    value.attention_config = SimpleNamespace(hisparse_config=object() if explicit else None)
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 8}
+    )
+    validate_glm54_config(value)
+    value.kv_transfer_config.kv_role = "kv_producer"
+    with pytest.raises(ValueError, match="kv_both"):
+        validate_glm54_config(value)
+
+
+def test_explicit_hisparse_requires_packed_kv_and_matching_connector():
+    value = config()
+    value.attention_config = SimpleNamespace(hisparse_config=object())
+    with pytest.raises(ValueError, match="packed C8"):
+        validate_glm54_config(value)
+    value.cache_config.cache_dtype = "int8"
+    validate_glm54_config(value)
+    value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
+    with pytest.raises(ValueError, match="requires HiSparseConnector"):
+        validate_glm54_config(value)
+
+
+def test_hisparse_pd_consumer_requires_packed_kv():
+    value = config()
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="packed C8"):
+        validate_glm54_config(value)
+    value.cache_config.cache_dtype = "int8"
+    validate_glm54_config(value)
 
 
 @pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
