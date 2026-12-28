@@ -225,12 +225,15 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
 
 def _validate_glm54_transfer(transfer: KVTransferConfig | None, cache_dtype: str, hisparse: bool) -> None:
     # Core infers HiSparse from the connector after the model hook.
-    connector = transfer.kv_connector if transfer is not None else None
-    if transfer is not None and connector == "HiSparseConnector" and transfer.kv_role != "kv_both":
-        raise ValueError("GLM-5.4 local HiSparse requires kv_both")
-    has_hisparse = connector == "HiSparseConnector" or (
-        transfer is not None and connector == "MultiConnector" and transfer.has_connector("HiSparseConnector")
-    )
+    has_hisparse = transfer is not None and transfer.has_connector("HiSparseConnector")
+    if transfer is not None and has_hisparse:
+        roles = {transfer.kv_connector: transfer.kv_role}
+        if transfer.kv_connector == "MultiConnector":
+            roles = {c.get("kv_connector"): c.get("kv_role") for c in transfer.kv_connector_extra_config["connectors"]}
+        pd_decode = any(roles.get(name) == "kv_consumer" for name in ("MooncakeConnectorV2", "MooncakePullConnector"))
+        role = roles["HiSparseConnector"]
+        if role != "kv_both" and not (pd_decode and role == "kv_consumer"):
+            raise ValueError("GLM-5.4 local HiSparse requires kv_both")
     if hisparse or has_hisparse:
         if transfer is not None and not has_hisparse:
             raise ValueError("GLM-5.4 local HiSparse or PD decode requires HiSparseConnector")
@@ -239,6 +242,7 @@ def _validate_glm54_transfer(transfer: KVTransferConfig | None, cache_dtype: str
         return
     if transfer is None:
         return
+    connector = transfer.kv_connector
     if connector in ("MultiConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"):
         return
     if connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
