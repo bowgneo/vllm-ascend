@@ -278,8 +278,19 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 requires BF16")
     if vllm_config.speculative_config is not None:
         raise ValueError("GLM-5.4 text generation does not support speculative decoding")
-    hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
-    _validate_glm54_transfer(vllm_config.kv_transfer_config, cache_dtype, hisparse)
+    transfer = vllm_config.kv_transfer_config
+    hisparse = is_hisparse_enabled(vllm_config)
+    _validate_glm54_transfer(transfer, cache_dtype, hisparse)
+    if (
+        hisparse
+        and transfer is None
+        and vllm_config.cache_config.enable_prefix_caching
+        and getattr(vllm_config.attention_config.hisparse_config, "auto_total_host_mem_gib", None) is not None
+    ):
+        raise ValueError(
+            "GLM-5.4 HiSparse does not support auto_total_host_mem_gib with prefix caching. "
+            "Configure HiSparseConnector with host_pool_gib instead."
+        )
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
     if getattr(parallel, "enable_eplb", False):
