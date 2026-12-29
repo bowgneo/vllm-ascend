@@ -110,6 +110,7 @@ def _load_production():
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("pool_worker.py", {"_group_key_head_mode", "_uses_shared_dcp_region"}, "BaseKVPoolWorker")
+    load("layerwise/metadata.py", {"SharedBlockData"})
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
     load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
     load(
@@ -230,7 +231,8 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 if key not in pool:
                     pool[key] = np.full(shard_bytes + 2 * guard, 255, dtype=np.uint8)
                 address = pool[key].ctypes.data + guard
-                src, size, dst = builder._build_transfer_arrays(np.array([0]), np.array([address]), 0)
+                shared = self.production["SharedBlockData"](np.array([0]), np.array([address]), [], [])
+                src, size, dst = builder._build_transfer_arrays(shared, 0)
                 for start, count, end in zip(src, size, dst):
                     ctypes.memmove(int(end), int(start), int(count))
                 sources.append((key, source))
@@ -389,9 +391,10 @@ class TestMemcachePCPDCP(unittest.TestCase):
                         group_layer_cache_entry_offsets={0: [0, 1]},
                     )
                     builder = self.production["LayerBatchBuilder"](database, 4, 1)
-                    local, size, remote = builder._build_transfer_arrays(
-                        np.array([column]), np.array([wire.ctypes.data]), 0
+                    shared = self.production["SharedBlockData"](
+                        np.array([column]), np.array([wire.ctypes.data]), [], []
                     )
+                    local, size, remote = builder._build_transfer_arrays(shared, 0)
                     src, dst = (local, remote) if direction == 0 else (remote, local)
                     ctypes.memmove(int(dst[0]), int(src[0]), int(size[0]))
                 self.assertEqual(column, tokens // 1536 - 1)

@@ -193,19 +193,15 @@ class LayerBatchBuilder:
         )
 
     def _build_transfer_arrays(
-        self,
-        block_ids_arr: np.ndarray,
-        base_gvas_arr: np.ndarray,
-        layer_id: int,
-        entry_span: tuple[int, int] | None = None,
-        temporary_entry_offset: int | None = None,
-        temporary_block_mask: np.ndarray | None = None,
+        self, shared: SharedBlockData, layer_id: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if entry_span is None:
+        base_gvas_arr = shared.block_gvas_arr
+        assert base_gvas_arr is not None
+        if shared.entry_span is None:
             base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
             end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
         else:
-            base_offset, end_offset = entry_span
+            base_offset, end_offset = shared.entry_span
         layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
         layer_block_len = self._block_len_np[base_offset:end_offset]
         layer_block_stride = self._block_stride_np[base_offset:end_offset]
@@ -214,13 +210,14 @@ class LayerBatchBuilder:
             (np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64))
         )
         rank_layer_offset: int | np.ndarray = self.layer_byte_offset + int(self._block_len_np[:base_offset].sum())
-        if temporary_entry_offset is not None:
+        temporary_offset = shared.temporary_entry_offset
+        if temporary_offset is not None:
             # Temporary pages only contain this rank's entries. Save and restore
             # use the same offset without adding the public page's rank offset.
-            if temporary_block_mask is None:
-                rank_layer_offset = temporary_entry_offset
+            if shared.temporary_block_mask is None:
+                rank_layer_offset = temporary_offset
             else:
-                rank_layer_offset = np.where(temporary_block_mask, temporary_entry_offset, rank_layer_offset)[:, None]
+                rank_layer_offset = np.where(shared.temporary_block_mask, temporary_offset, rank_layer_offset)[:, None]
         if base_gvas_arr.size > 0 and np.any(base_gvas_arr <= 0):
             # Zero GVAs here are expected: blocks already committed in the
             # pool or excluded by masks are intentionally not allocated.
@@ -246,7 +243,7 @@ class LayerBatchBuilder:
             base_gvas_arr.tolist(),
         )
 
-        addr_arr = layer_base_addrs[None, :] + block_ids_arr[:, None] * layer_block_stride[None, :]
+        addr_arr = layer_base_addrs[None, :] + shared.block_ids_arr[:, None] * layer_block_stride[None, :]
         size_arr = np.broadcast_to(layer_block_len, addr_arr.shape)
         gvas_arr = base_gvas_arr[:, None] + rank_layer_offset + layer_inner_offsets[None, :]
 
@@ -498,15 +495,7 @@ class LayerBatchBuilder:
                 load_keys=shared.load_keys,
             )
 
-        assert shared.block_gvas_arr is not None
-        addr_array, size_array, gvas_array = self._build_transfer_arrays(
-            shared.block_ids_arr,
-            shared.block_gvas_arr,
-            layer_id,
-            shared.entry_span,
-            shared.temporary_entry_offset,
-            shared.temporary_block_mask,
-        )
+        addr_array, size_array, gvas_array = self._build_transfer_arrays(shared, layer_id)
 
         return LayerBatchReqMeta(
             req_ids=shared.req_ids,
